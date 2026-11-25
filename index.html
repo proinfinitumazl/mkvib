@@ -1081,7 +1081,7 @@ table{font-size:14px}thead th{background:#f0f5f8;font-size:12px;letter-spacing:.
       <button class="nav-item active" data-tab="dashboard"><span class="ic">◆</span> Dashboard</button>
       <button class="nav-item" data-tab="sales"><span class="ic">₹</span> Sales Report</button>
       <button class="nav-item" data-tab="inventory"><span class="ic">▤</span> Inventory</button>
-      <button class="nav-item alert" data-tab="lowstock"><span class="ic">▼</span> Low Stock <span class="count" id="low-stock-count">0</span></button>
+      <button class="nav-item" data-tab="lowstock"><span class="ic">▼</span> Low Stock <span class="count" id="low-stock-count">—</span></button>
       <button class="nav-item" data-tab="activity"><span class="ic">≡</span> Activity Log</button>
       <a href="barcode.html" class="nav-link-barcode" title="Open KVIB Barcode Studio (Khadi Tags &amp; VI Stickers)">
         <span class="ic">🏷️</span>
@@ -1136,7 +1136,7 @@ table{font-size:14px}thead th{background:#f0f5f8;font-size:12px;letter-spacing:.
           <div class="mini-stat-col">
             <div class="mini-stat"><span class="lbl">This week</span><span class="val" id="mini-week">₹0</span></div>
             <div class="mini-stat"><span class="lbl">This month</span><span class="val" id="mini-month">₹0</span></div>
-            <div class="mini-stat bad"><span class="lbl">Low stock items</span><span class="val" id="mini-lowstock">0</span><button class="go" data-goto="lowstock" style="background:none;border:0;padding-block:5px;">View →</button></div>
+            <div class="mini-stat bad"><span class="lbl">Low stock items</span><span class="val" id="mini-lowstock">—</span><button class="go" data-goto="lowstock" style="background:none;border:0;padding-block:5px;">View →</button></div>
           </div>
         </div>
 
@@ -1398,7 +1398,7 @@ async function refreshTokenSilently(){
       body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(rt)}`
     });
     const data = await res.json();
-    if(!res.ok) return false;
+    if(!res.ok || localStorage.getItem("kvib_monitor_refresh") !== rt) return false;
     state.idToken = data.id_token;
     state.refreshToken = data.refresh_token;
     state.tokenExpiry = Date.now() + Number(data.expires_in)*1000;
@@ -1415,54 +1415,218 @@ async function ensureToken(){
   return state.idToken;
 }
 
+let request = null;
+let stream = null;
+let activityStream = null;
+let tokenRefresh = null;
+let viewReady = false;
+let inventoryReady = false;
+
+function isStockPage(tab){
+  return tab === "inventory" || tab === "lowstock";
+}
+
+function setLowStockCount(count){
+  document.getElementById("low-stock-count").textContent = count ?? "—";
+  document.getElementById("mini-lowstock").textContent = count ?? "—";
+  document.querySelector('[data-tab="lowstock"]').classList.toggle("alert",count > 0);
+}
+
+function stopReads(){
+  inventoryReady = viewReady = false;
+  request?.abort();
+  request = null;
+  stream?.close();
+  activityStream?.close();
+  stream = activityStream = null;
+}
+
 function signOut(){
+  stopReads();
+  state.items = {};
+  state.ledger = [];
+  state._salesRowsForExport = [];
+  clearInterval(state.refreshTimer);
+  state.refreshTimer = null;
+  renderAll();
+  setLowStockCount(null);
   state.idToken=null; state.refreshToken=null; state.email="";
   localStorage.removeItem("kvib_monitor_refresh");
   localStorage.removeItem("kvib_monitor_email");
-  if(state.refreshTimer) clearInterval(state.refreshTimer);
   document.getElementById("app-shell").classList.remove("show");
   document.getElementById("login-screen").style.display = "flex";
 }
 
+function databaseUrl(path, token, query = {}){
+  const params = new URLSearchParams({auth:token});
+  for(const [key,value] of Object.entries(query)) params.set(key, JSON.stringify(value));
+  return CONFIG.FIREBASE_URL.replace(/\/$/,"") + "/" + path + ".json?" + params;
+}
+
+// Firebase sends an initial snapshot, followed by puts, patches and deletions.
+function subscribe(path, token, onData, onError){
+  const source = new EventSource(databaseUrl(path, token));
+  let cache = Object.create(null);
+  function put(path, value){
+    const keys = path.split("/").filter(Boolean);
+    if(!keys.length){ cache = value || Object.create(null); return; }
+    let node = cache;
+    for(const key of keys.slice(0,-1)){
+      if(!Object.hasOwn(node,key) || !node[key] || typeof node[key] !== "object")
+        Object.defineProperty(node,key,{value:Object.create(null),enumerable:true,configurable:true,writable:true});
+      node = node[key];
+    }
+    const key = keys[keys.length-1];
+    if(value === null) delete node[key];
+    else Object.defineProperty(node,key,{value,enumerable:true,configurable:true,writable:true});
+  }
+  for(const type of ["put","patch"]){
+    source.addEventListener(type,event=>{
+      if(source.readyState === EventSource.CLOSED) return;
+      const {path,data} = JSON.parse(event.data);
+      if(type==="put") put(path,data);
+      else for(const [key,value] of Object.entries(data)) put(path+"/"+key,value);
+      onData(cache);
+    });
+  }
+  for(const event of ["error","cancel","auth_revoked"]){
+    source.addEventListener(event,()=>{source.close(); onError(event);});
+  }
+  return source;
+}
+
+function ledgerRows(data){
+  return Object.entries(data || {}).filter(([,e])=>e).map(([key,e])=>({
+    key, tx_date:e.tx_date, dt:parseUtc(e.tx_date), tx_type:e.tx_type || "SYS",
+    item_name:e.item_name || "", barcode:e.barcode || "",
+    qty:Number(e.qty)||0, total_amount:Number(e.total_amount)||0,
+    unit_cost:Number(e.unit_cost)||0, user:e.user || "system", notes:e.notes || ""
+  })).sort((a,b)=>(b.dt?.getTime()||0)-(a.dt?.getTime()||0));
+}
+
+async function readLedger(token, query, signal){
+  const res = await fetch(databaseUrl("ledger",token,{orderBy:"tx_date",...query}),{signal});
+  if(!res.ok){
+    const detail = await res.text();
+    if(res.status===400 && /index/i.test(detail)) throw new Error("Sales history needs the Firebase ledger date index.");
+    throw new Error("Couldn’t load transactions. Try Refresh.");
+  }
+  return await res.json() || {};
+}
+
 async function fetchData(showSpinner){
+  if(document.hidden || !state.idToken) return;
+  request?.abort();
+  const controller = new AbortController();
+  request = controller;
+  const tab = state.currentTab;
   const btn = document.getElementById("refresh-btn");
-  if(showSpinner) btn.classList.add("spinning");
+  btn.classList.toggle("spinning",showSpinner);
   setSync("connecting");
   try{
-    const token = await ensureToken();
-    const [itemsRes, ledgerRes] = await Promise.all([
-      fetch(`${CONFIG.FIREBASE_URL}/items.json?auth=${token}`),
-      fetch(`${CONFIG.FIREBASE_URL}/ledger.json?auth=${token}`)
-    ]);
-    if(!itemsRes.ok || !ledgerRes.ok) throw new Error("Couldn't reach the database. Check your connection.");
-    const itemsData = await itemsRes.json();
-    const ledgerData = await ledgerRes.json();
-
-    state.items = itemsData || {};
-    state.ledger = [];
-    if(ledgerData){
-      for(const key in ledgerData){
-        const e = ledgerData[key];
-        state.ledger.push({
-          key,
-          tx_date: e.tx_date, dt: parseUtc(e.tx_date),
-          barcode: e.barcode || "", item_name: e.item_name || "",
-          tx_type: e.tx_type || "SYS", qty: Number(e.qty)||0,
-          total_amount: Number(e.total_amount)||0, unit_cost: Number(e.unit_cost)||0,
-          user: e.user || "system", notes: e.notes || ""
-        });
-      }
-      state.ledger.sort((a,b)=> (b.dt?b.dt.getTime():0) - (a.dt?a.dt.getTime():0));
+    tokenRefresh ??= ensureToken().finally(()=>{tokenRefresh=null;});
+    const token = await tokenRefresh;
+    if(request !== controller) return;
+    if(isStockPage(tab) && !stream){
+      stream = subscribe("items",token,items=>{
+        inventoryReady = true;
+        state.items = items;
+        if(state.currentTab==="inventory") renderInventory();
+        else renderLowStock();
+        const count = itemsArray().filter(it=>Number(it.current_stock)<=Number(it.low_stock_threshold)).length;
+        setLowStockCount(count);
+        if(viewReady) showUpdated();
+      },event=>{
+        inventoryReady=false;
+        stream=null;
+        if(event==="auth_revoked") state.tokenExpiry=0;
+        setSync("bad","Inventory disconnected. Try Refresh.");
+      });
     }
-    setSync("ok");
-    document.getElementById("last-sync-text").textContent =
-      `${itemsArray().length} items · ${state.ledger.length} activity records · updated ` + new Date().toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit", timeZone:"Asia/Kolkata"});
-    renderAll();
+    if(tab === "activity"){
+      if(!activityStream) activityStream = subscribe("ledger",token,data=>{
+        state.ledger = ledgerRows(data);
+        renderActivity();
+        viewReady=true;
+        showUpdated();
+      },event=>{
+        viewReady=false;
+        activityStream=null;
+        if(event==="auth_revoked") state.tokenExpiry=0;
+        setSync("bad","Activity disconnected. Try Refresh.");
+      });
+      if(viewReady) showUpdated();
+    }else if(tab==="dashboard" || tab==="sales"){
+      const now = new Date();
+      const {from,to} = tab==="sales" ? salesRangeBounds() :
+        {from:new Date(Math.min(startOfMonth(now),daysAgo(13))),to:now};
+      // Date prefixes cover both SQLite space-separated and ISO timestamps.
+      // Include adjacent UTC dates for records with explicit zone offsets.
+      const prefix = ms=>new Date(ms).toISOString().slice(0,10);
+      const data = await readLedger(token,{
+        startAt:prefix(from.getTime()-86400000), endAt:prefix(to.getTime()+86400000)+"~"
+      }, controller.signal);
+      if(tab==="dashboard" && Object.keys(data).length<6){
+        Object.assign(data,await readLedger(token,{limitToLast:6},controller.signal));
+      }
+      if(request !== controller) return;
+      state.ledger = ledgerRows(data);
+      if(tab==="sales"){
+        renderSales();
+        document.getElementById("sales-export-btn").disabled=false;
+      }else renderDashboard();
+      viewReady=true;
+      showUpdated();
+    }else {
+      viewReady=true;
+      if(inventoryReady) showUpdated();
+    }
   }catch(err){
-    setSync("bad", err.message);
+    if(request===controller){
+      viewReady=false;
+      setSync("bad",err.message);
+      if(tab==="sales") document.getElementById("sr-summary-line").textContent=err.message;
+    }
   }finally{
-    if(showSpinner) btn.classList.remove("spinning");
+    if(request===controller) btn.classList.remove("spinning");
   }
+}
+
+function showUpdated(){
+  if(!viewReady || (isStockPage(state.currentTab) && !inventoryReady)) return;
+  setSync("ok");
+  document.getElementById("last-sync-text").textContent = "Updated " +
+    new Date().toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit",timeZone:"Asia/Kolkata"});
+}
+
+function changeView(){
+  viewReady=false;
+  if(state.currentTab==="activity"){
+    document.getElementById("activity-table-body").replaceChildren();
+    document.getElementById("activity-empty").style.display="none";
+    document.getElementById("activity-load-more-wrap").style.display="none";
+  }
+  if(state.currentTab==="sales"){
+    for(const id of ["sr-gross","sr-returns","sr-discounts","sr-net"])
+      document.getElementById(id).textContent="—";
+    document.getElementById("sales-table-body").replaceChildren();
+    document.getElementById("sales-empty").style.display="none";
+    document.getElementById("sr-summary-line").textContent="Loading selected dates…";
+  }
+  if(!isStockPage(state.currentTab)){
+    stream?.close();
+    stream=null;
+    inventoryReady=false;
+  }else if(inventoryReady){
+    if(state.currentTab==="inventory") renderInventory();
+    else renderLowStock();
+  }
+  activityStream?.close();
+  activityStream=null;
+  state.ledger=[];
+  state._salesRowsForExport=[];
+  document.getElementById("sales-export-btn").disabled=true;
+  fetchData(false);
 }
 
 function setSync(kind, msg){
@@ -1551,12 +1715,6 @@ function renderDashboard(){
 
   document.getElementById("mini-week").textContent = fmtMoney(week.net);
   document.getElementById("mini-month").textContent = fmtMoney(month.net);
-
-  const items = itemsArray();
-  const lowStock = items.filter(it => Number(it.current_stock) <= Number(it.low_stock_threshold));
-  document.getElementById("mini-lowstock").textContent = lowStock.length;
-  document.getElementById("low-stock-count").textContent = lowStock.length;
-  document.querySelector('[data-tab="lowstock"]').classList.toggle("alert", lowStock.length>0);
 
   renderTrendChart();
   renderTopSellers(todayRows);
@@ -1845,6 +2003,7 @@ const PAGE_META = {
 };
 
 function goToTab(tab){
+  const changed = state.currentTab !== tab;
   state.currentTab = tab;
   document.querySelectorAll(".nav-item").forEach(b=>b.classList.toggle("active", b.dataset.tab===tab));
   document.querySelectorAll(".page").forEach(p=>p.classList.remove("active"));
@@ -1854,9 +2013,14 @@ function goToTab(tab){
   document.getElementById("sidebar").classList.remove("open");
   document.getElementById("sidebar-overlay").classList.remove("show");
   document.getElementById("content").scrollTop = 0;
+  if(changed) changeView();
 }
 
 function wireEvents(){
+  document.addEventListener("visibilitychange",()=>{
+    if(document.hidden) stopReads();
+    else if(state.refreshTimer) fetchData(false);
+  });
   document.querySelectorAll(".nav-item").forEach(b => b.addEventListener("click", ()=>goToTab(b.dataset.tab)));
   document.querySelectorAll("[data-goto]").forEach(b => b.addEventListener("click", ()=>goToTab(b.dataset.goto)));
 
@@ -1880,15 +2044,15 @@ function wireEvents(){
     document.querySelectorAll("#sales-range-chips .chip").forEach(c=>c.classList.remove("active"));
     btn.classList.add("active");
     state.salesRange = btn.dataset.range;
-    renderSales();
+    changeView();
   });
   document.getElementById("sales-date-apply").addEventListener("click", ()=>{
     const from = document.getElementById("sales-date-from").value;
     const to = document.getElementById("sales-date-to").value;
-    if(!from || !to) return;
+    if(!from || !to || from>to){ alert("Choose a valid start and end date."); return; }
     state.salesCustom = {from, to};
     document.querySelectorAll("#sales-range-chips .chip").forEach(c=>c.classList.remove("active"));
-    renderSales();
+    changeView();
   });
   document.getElementById("sales-export-btn").addEventListener("click", exportSalesCsv);
 
@@ -1983,7 +2147,7 @@ function enterApp(){
   document.getElementById("app-shell").classList.add("show");
   document.getElementById("user-email").textContent = state.email || "—";
   document.getElementById("user-avatar").textContent = (state.email||"?").charAt(0).toUpperCase();
-  fetchData(false);
+  changeView();
   if(state.refreshTimer) clearInterval(state.refreshTimer);
   state.refreshTimer = setInterval(()=>fetchData(false), 60000);
 }
