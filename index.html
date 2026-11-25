@@ -1417,7 +1417,9 @@ async function ensureToken(){
 
 let request = null;
 let stream = null;
-let activityStream = null;
+let ledgerStream = null;
+let ledgerStreamReady = false;
+let missingDateIndex = false;
 let tokenRefresh = null;
 let viewReady = false;
 let inventoryReady = false;
@@ -1433,15 +1435,16 @@ function setLowStockCount(count){
 }
 
 function stopReads(){
-  inventoryReady = viewReady = false;
+  ledgerStreamReady = inventoryReady = viewReady = false;
   request?.abort();
   request = null;
   stream?.close();
-  activityStream?.close();
-  stream = activityStream = null;
+  ledgerStream?.close();
+  stream = ledgerStream = null;
 }
 
 function signOut(){
+  missingDateIndex=false;
   stopReads();
   state.items = {};
   state.ledger = [];
@@ -1508,10 +1511,42 @@ async function readLedger(token, query, signal){
   const res = await fetch(databaseUrl("ledger",token,{orderBy:"tx_date",...query}),{signal});
   if(!res.ok){
     const detail = await res.text();
-    if(res.status===400 && /index/i.test(detail)) throw new Error("Sales history needs the Firebase ledger date index.");
+    if(res.status===400 && /index not defined|no index defined/i.test(detail)) return null;
     throw new Error("Couldn’t load transactions. Try Refresh.");
   }
   return await res.json() || {};
+}
+
+function renderLedgerPage(){
+  if(state.currentTab==="activity") renderActivity();
+  else if(state.currentTab==="sales"){
+    renderSales();
+    document.getElementById("sales-export-btn").disabled=false;
+  }else renderDashboard();
+  viewReady=true;
+  showUpdated();
+}
+
+function useLedgerStream(token){
+  if(ledgerStream){
+    if(ledgerStreamReady) renderLedgerPage();
+    return;
+  }
+  const source = subscribe("ledger",token,data=>{
+    if(ledgerStream!==source) return;
+    state.ledger=ledgerRows(data);
+    ledgerStreamReady=true;
+    renderLedgerPage();
+  },event=>{
+    if(ledgerStream!==source) return;
+    viewReady=ledgerStreamReady=false;
+    ledgerStream=null;
+    if(event==="auth_revoked") state.tokenExpiry=0;
+    const message="Transactions disconnected. Try Refresh.";
+    setSync("bad",message);
+    if(state.currentTab==="sales") document.getElementById("sr-summary-line").textContent=message;
+  });
+  ledgerStream=source;
 }
 
 async function fetchData(showSpinner){
@@ -1543,19 +1578,8 @@ async function fetchData(showSpinner){
         setSync("bad","Inventory disconnected. Try Refresh.");
       });
     }
-    if(tab === "activity"){
-      if(!activityStream) activityStream = subscribe("ledger",token,data=>{
-        state.ledger = ledgerRows(data);
-        renderActivity();
-        viewReady=true;
-        showUpdated();
-      },event=>{
-        viewReady=false;
-        activityStream=null;
-        if(event==="auth_revoked") state.tokenExpiry=0;
-        setSync("bad","Activity disconnected. Try Refresh.");
-      });
-      if(viewReady) showUpdated();
+    if(tab==="activity" || (missingDateIndex && !isStockPage(tab))){
+      useLedgerStream(token);
     }else if(tab==="dashboard" || tab==="sales"){
       const now = new Date();
       const {from,to} = tab==="sales" ? salesRangeBounds() :
@@ -1566,17 +1590,19 @@ async function fetchData(showSpinner){
       const data = await readLedger(token,{
         startAt:prefix(from.getTime()-86400000), endAt:prefix(to.getTime()+86400000)+"~"
       }, controller.signal);
-      if(tab==="dashboard" && Object.keys(data).length<6){
-        Object.assign(data,await readLedger(token,{limitToLast:6},controller.signal));
+      if(request !== controller) return;
+      let recent = {};
+      if(data && tab==="dashboard" && Object.keys(data).length<6){
+        recent = await readLedger(token,{limitToLast:6},controller.signal);
       }
       if(request !== controller) return;
-      state.ledger = ledgerRows(data);
-      if(tab==="sales"){
-        renderSales();
-        document.getElementById("sales-export-btn").disabled=false;
-      }else renderDashboard();
-      viewReady=true;
-      showUpdated();
+      if(data===null || recent===null){
+        missingDateIndex=true;
+        useLedgerStream(token);
+      }else{
+        state.ledger = ledgerRows(Object.assign(data,recent));
+        renderLedgerPage();
+      }
     }else {
       viewReady=true;
       if(inventoryReady) showUpdated();
@@ -1621,9 +1647,12 @@ function changeView(){
     if(state.currentTab==="inventory") renderInventory();
     else renderLowStock();
   }
-  activityStream?.close();
-  activityStream=null;
-  state.ledger=[];
+  if(!missingDateIndex || isStockPage(state.currentTab)){
+    ledgerStream?.close();
+    ledgerStream=null;
+    ledgerStreamReady=false;
+    state.ledger=[];
+  }
   state._salesRowsForExport=[];
   document.getElementById("sales-export-btn").disabled=true;
   fetchData(false);
