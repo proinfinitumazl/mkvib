@@ -1276,7 +1276,13 @@ table{font-size:14px}thead th{background:#f0f5f8;font-size:12px;letter-spacing:.
         </div>
       </section>
 
-      <div class="filter-bar" id="record-pager" style="display:none"><span id="record-range"></span><button class="btn btn-ghost" id="record-prev">Previous</button><button class="btn btn-ghost" id="record-next">Next</button></div>
+      <div class="filter-bar" id="record-pager" style="display:none"><span id="record-range"></span><button class="btn btn-ghost" id="record-prev">Previous</button><button class="btn btn-ghost" id="record-next">Next</button>
+        <form id="record-jump" style="display:flex;align-items:center;gap:8px">
+          <label for="record-page">Jump to page</label>
+          <input id="record-page" type="number" inputmode="numeric" min="1" step="1" required style="width:5em;padding:6px">
+          <button class="btn btn-ghost" type="submit">Go</button>
+        </form>
+      </div>
     </div>
   </div>
 </div>
@@ -1568,8 +1574,20 @@ function compareKeys(a,b){
 
 async function loadRecordPage(tab,token,controller,target){
   const path=isStockPage(tab)?"items":"ledger";
+  let starts=pageStarts;
+  if(target>=starts.length){
+    // Firebase uses key cursors. Resolve an unseen destination using keys only.
+    const response=await fetch(databaseUrl(path,token,{shallow:true}),{signal:controller.signal});
+    if(!response.ok) throw new Error("Couldn’t look up that page. Try again.");
+    const index=await response.json() || {};
+    if(request!==controller) return;
+    const keys=Object.keys(index).filter(k=>index[k]!=null).sort(compareKeys);
+    starts=[null];
+    for(let i=pageSize;i<keys.length;i+=pageSize) starts.push(keys[i]);
+    target=Math.min(target,starts.length-1);
+  }
   const query={orderBy:"$key",limitToFirst:pageSize+1};
-  if(pageStarts[target]!=null) query.startAt=pageStarts[target];
+  if(starts[target]!=null) query.startAt=starts[target];
   const res=await fetch(databaseUrl(path,token,query),{signal:controller.signal});
   if(!res.ok) throw new Error("Couldn’t load this page. Try Refresh.");
   const data=await res.json() || {};
@@ -1577,8 +1595,12 @@ async function loadRecordPage(tab,token,controller,target){
   const keys=Object.keys(data).filter(k=>data[k]!=null).sort(compareKeys);
   nextStart=keys[pageSize] ?? null;
   pageNumber=target;
-  pageStarts.length=target+1;
-  if(nextStart!==null) pageStarts.push(nextStart);
+  pageStarts=starts;
+  if(pageStarts[target+1]!==nextStart){
+    pageStarts.length=target+1;
+    if(nextStart!==null) pageStarts.push(nextStart);
+  }
+  document.getElementById("record-page").value=String(target+1);
   const records=Object.fromEntries(keys.slice(0,pageSize).map(k=>[k,data[k]]));
   if(isStockPage(tab)){
     state.items=records;
@@ -2107,6 +2129,11 @@ function requestCompleteReport(){
 }
 
 function wireEvents(){
+  document.getElementById("record-jump").addEventListener("submit",event=>{
+    event.preventDefault();
+    const page=document.getElementById("record-page").valueAsNumber;
+    if(Number.isSafeInteger(page) && page>=1) fetchData(true,page-1);
+  });
   document.getElementById("record-prev").addEventListener("click",()=>{if(pageNumber>0) fetchData(true,pageNumber-1);});
   document.getElementById("record-next").addEventListener("click",()=>{if(nextStart!==null) fetchData(true,pageNumber+1);});
   document.getElementById("report-load").addEventListener("click",requestCompleteReport);
