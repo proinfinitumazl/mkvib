@@ -1431,7 +1431,7 @@ let request = null;
 const pageSize=50;
 let pageStarts=[null];
 let pageNumber=0;
-let nextStart=null;
+let hasNextPage=false;
 let fullReportRequested=false;
 let ledgerStream = null;
 let ledgerStreamReady = false;
@@ -1513,13 +1513,13 @@ function subscribe(path, token, onData, onError){
   return source;
 }
 
-function ledgerRows(data){
+function ledgerRows(data,compare=(a,b)=>(b.dt?.getTime()||0)-(a.dt?.getTime()||0)){
   return Object.entries(data || {}).filter(([,e])=>e).map(([key,e])=>({
     key, tx_date:e.tx_date, dt:parseUtc(e.tx_date), tx_type:e.tx_type || "SYS",
     item_name:e.item_name || "", barcode:e.barcode || "",
     qty:Number(e.qty)||0, total_amount:Number(e.total_amount)||0,
     unit_cost:Number(e.unit_cost)||0, user:e.user || "system", notes:e.notes || ""
-  })).sort((a,b)=>(b.dt?.getTime()||0)-(a.dt?.getTime()||0));
+  })).sort(compare);
 }
 
 async function readLedger(token, query, signal){
@@ -1533,8 +1533,15 @@ async function readLedger(token, query, signal){
 }
 
 function renderLedgerPage(){
-  if(state.currentTab==="activity") renderActivity();
-  else if(state.currentTab==="sales"){
+  if(state.currentTab==="activity"){
+    // The optional full-history stream is already sorted. Page it locally.
+    const last=Math.max(0,Math.ceil(state.ledger.length/pageSize)-1);
+    pageNumber=Math.min(pageNumber,last);
+    renderActivity();
+    showRecordPage(pageNumber,Math.min(pageSize,state.ledger.length-pageNumber*pageSize),pageNumber<last);
+    return;
+  }
+  if(state.currentTab==="sales"){
     renderSales();
     document.getElementById("sales-export-btn").disabled=false;
   }else renderDashboard();
@@ -1549,7 +1556,7 @@ function useLedgerStream(token){
   }
   const source = subscribe("ledger",token,data=>{
     if(ledgerStream!==source) return;
-    state.ledger=ledgerRows(data);
+    state.ledger=ledgerRows(data,state.currentTab==="activity" ? activityOrder : undefined);
     ledgerStreamReady=true;
     renderLedgerPage();
   },event=>{
@@ -1572,8 +1579,21 @@ function compareKeys(a,b){
   return a<b?-1:a>b?1:0;
 }
 
-async function loadRecordPage(tab,token,controller,target){
-  const path=isStockPage(tab)?"items":"ledger";
+function showRecordPage(target,count,more){
+  const input=document.getElementById("record-page");
+  if(target!==pageNumber || document.activeElement!==input) input.value=String(target+1);
+  pageNumber=target;
+  hasNextPage=more;
+  document.getElementById("record-range").textContent="Page "+(target+1)+" · "+count+" records · Filters apply to this page";
+  document.getElementById("record-prev").disabled=target===0;
+  document.getElementById("record-next").disabled=!more;
+  document.getElementById("record-pager").style.display="flex";
+  viewReady=true;
+  showUpdated();
+}
+
+async function loadStockPage(tab,token,controller,target){
+  const path="items";
   let starts=pageStarts;
   if(target>=starts.length){
     // Firebase uses key cursors. Resolve an unseen destination using keys only.
@@ -1593,34 +1613,69 @@ async function loadRecordPage(tab,token,controller,target){
   const data=await res.json() || {};
   if(request!==controller) return;
   const keys=Object.keys(data).filter(k=>data[k]!=null).sort(compareKeys);
-  nextStart=keys[pageSize] ?? null;
-  pageNumber=target;
+  const nextStart=keys[pageSize] ?? null;
   pageStarts=starts;
   if(pageStarts[target+1]!==nextStart){
     pageStarts.length=target+1;
     if(nextStart!==null) pageStarts.push(nextStart);
   }
-  document.getElementById("record-page").value=String(target+1);
-  const records=Object.fromEntries(keys.slice(0,pageSize).map(k=>[k,data[k]]));
-  if(isStockPage(tab)){
-    state.items=records;
-    inventoryReady=true;
-    if(tab==="inventory") renderInventory();
-    else renderLowStock();
-  }else{
-    state.ledger=ledgerRows(records);
+  state.items=Object.fromEntries(keys.slice(0,pageSize).map(k=>[k,data[k]]));
+  inventoryReady=true;
+  if(tab==="inventory") renderInventory();
+  else renderLowStock();
+  showRecordPage(target,Math.min(keys.length,pageSize),nextStart!==null);
+}
+
+// Match Firebase's tx_date index, including microseconds and the key tie-breaker.
+// The POS writes UTC timestamps in sortable YYYY-MM-DD HH:MM:SS.ffffff form.
+function activityOrder(a,b){
+  const x=a.tx_date || "", y=b.tx_date || "";
+  return x===y ? compareKeys(b.key,a.key) : x>y ? -1 : 1;
+}
+
+async function loadActivityPage(token,controller,target){
+  const starts=pageStarts.slice(0,target+1);
+  while(true){
+    const first=starts.length-1;
+    const cursor=starts[first];
+    const skip=cursor?.skip ?? 0;
+    // A jump has to follow the date index, since IDs alone carry no date.
+    // Resolve at most ten pages per request, plus one row to detect Next.
+    const limit=Math.min(target-first+1,10)*pageSize;
+    const query={limitToLast:limit+skip+1};
+    if(cursor) query.endAt=cursor.date;
+    const data=await readLedger(token,query,controller.signal);
+    if(request!==controller) return;
+    if(data===null){
+      missingDateIndex=true;
+      loadReportFallback(token);
+      return;
+    }
+    const rows=ledgerRows(data,activityOrder);
+    // endAt is inclusive. Count lines of a single checkout already shown
+    // so that identical timestamps can span any number of pages.
+    let groupStart=0;
+    for(let i=0;i<rows.length;i++){
+      if(rows[i].tx_date!==rows[groupStart].tx_date) groupStart=i;
+      if(i>skip && (i-skip)%pageSize===0){
+        starts.push({date:rows[i].tx_date ?? null,skip:i-groupStart});
+      }
+    }
+    // The lookahead row identifies another page but isn't a complete page.
+    if(target>=starts.length-1 && rows.length===limit+skip+1) continue;
+    target=Math.min(target,starts.length-1);
+    const offset=skip+(target-first)*pageSize;
+    pageStarts=starts;
+    state.ledger=rows.slice(offset,offset+pageSize);
     renderActivity();
+    showRecordPage(target,state.ledger.length,target+1<starts.length);
+    return;
   }
-  document.getElementById("record-range").textContent="Page "+(target+1)+" · "+Math.min(keys.length,pageSize)+" records · Filters apply to this page";
-  document.getElementById("record-prev").disabled=target===0;
-  document.getElementById("record-next").disabled=nextStart===null;
-  document.getElementById("record-pager").style.display="flex";
-  viewReady=true;
-  showUpdated();
 }
 
 function loadReportFallback(token){
   if(fullReportRequested){ useLedgerStream(token); return; }
+  document.getElementById("record-pager").style.display="none";
   document.getElementById("report-prompt").style.display="flex";
   document.getElementById("page-"+state.currentTab).style.display="none";
   document.getElementById("sync-text").textContent="Report ready to load";
@@ -1641,10 +1696,13 @@ async function fetchData(showSpinner,target=pageNumber){
     tokenRefresh ??= ensureToken().finally(()=>{tokenRefresh=null;});
     const token = await tokenRefresh;
     if(request !== controller) return;
-    if(isStockPage(tab) || tab==="activity"){
-      await loadRecordPage(tab,token,controller,target);
+    if(isStockPage(tab)){
+      await loadStockPage(tab,token,controller,target);
     }else if(missingDateIndex){
+      if(tab==="activity") pageNumber=target;
       loadReportFallback(token);
+    }else if(tab==="activity"){
+      await loadActivityPage(token,controller,target);
     }else if(tab==="dashboard" || tab==="sales"){
       const now = new Date();
       const {from,to} = tab==="sales" ? salesRangeBounds() :
@@ -1679,7 +1737,10 @@ async function fetchData(showSpinner,target=pageNumber){
       if(tab==="sales") document.getElementById("sr-summary-line").textContent=err.message;
     }
   }finally{
-    if(request===controller) btn.classList.remove("spinning");
+    if(request===controller){
+      request=null;
+      btn.classList.remove("spinning");
+    }
   }
 }
 
@@ -1706,11 +1767,11 @@ function changeView(){
   stopReads();
   fullReportRequested=false;
   document.getElementById("report-prompt").style.display="none";
-  for(const tab of ["dashboard","sales"]) document.getElementById("page-"+tab).style.display="";
+  for(const tab of ["dashboard","sales","activity"]) document.getElementById("page-"+tab).style.display="";
   document.getElementById("record-pager").style.display="none";
   pageNumber=0;
   pageStarts=[null];
-  nextStart=null;
+  hasNextPage=false;
   state.ledger=[];
   state.items={};
   if(isStockPage(state.currentTab)){
@@ -2034,7 +2095,7 @@ function renderLowStock(){
 }
 
 function renderActivity(){
-  let rows = state.ledger;
+  let rows = fullReportRequested ? state.ledger.slice(pageNumber*pageSize,(pageNumber+1)*pageSize) : state.ledger;
   if(state.activityType!=="ALL") rows = rows.filter(e=>e.tx_type===state.activityType);
   if(state.activitySearch){
     const q = state.activitySearch.toLowerCase();
@@ -2135,7 +2196,7 @@ function wireEvents(){
     if(Number.isSafeInteger(page) && page>=1) fetchData(true,page-1);
   });
   document.getElementById("record-prev").addEventListener("click",()=>{if(pageNumber>0) fetchData(true,pageNumber-1);});
-  document.getElementById("record-next").addEventListener("click",()=>{if(nextStart!==null) fetchData(true,pageNumber+1);});
+  document.getElementById("record-next").addEventListener("click",()=>{if(hasNextPage) fetchData(true,pageNumber+1);});
   document.getElementById("report-load").addEventListener("click",requestCompleteReport);
   document.addEventListener("visibilitychange",()=>{
     if(document.hidden) stopReads();
@@ -2153,7 +2214,13 @@ function wireEvents(){
     document.getElementById("sidebar-overlay").classList.remove("show");
   });
 
-  document.getElementById("refresh-btn").addEventListener("click", ()=>fetchData(true));
+  document.getElementById("refresh-btn").addEventListener("click", ()=>{
+    if(state.currentTab==="activity"){
+      document.getElementById("content").scrollTop=0;
+      return fetchData(true,0);
+    }
+    return fetchData(true);
+  });
   document.getElementById("logout-btn").addEventListener("click", signOut);
 
   document.getElementById("sales-range-chips").addEventListener("click", e=>{
@@ -2268,7 +2335,11 @@ function enterApp(){
   if(state.currentTab==="home") changeView();
   else goToTab("home");
   if(state.refreshTimer) clearInterval(state.refreshTimer);
-  state.refreshTimer = setInterval(()=>{if(["dashboard","sales"].includes(state.currentTab)) fetchData(false);}, 60000);
+  state.refreshTimer = setInterval(()=>{
+    if(request) return;
+    if(["dashboard","sales"].includes(state.currentTab) ||
+       (state.currentTab==="activity" && pageNumber===0 && !ledgerStream)) fetchData(false);
+  }, 60000);
 }
 
 async function boot(){
