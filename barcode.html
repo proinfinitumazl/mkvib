@@ -699,23 +699,21 @@ table.inv-table tbody tr.row-selected {
   gap: 1px;
   background: #e2e8f0;
 }
-/* A4 Landscape (6 columns x 6 rows = 36 stickers) */
+/* A4 Landscape (6 columns x 8 rows = 48 stickers) */
 .virtual-sheet.layout-a4-land-sticker {
   width: 890px;
   height: 630px; /* A4 aspect ratio 297:210 */
   grid-template-columns: repeat(6, 1fr);
-  grid-template-rows: repeat(6, 1fr);
-  gap: 1px;
-  background: #e2e8f0;
+  grid-template-rows: repeat(8, 1fr);
+  padding: 12px;
 }
-/* A4 Portrait (4 columns x 8 rows = 32 stickers) */
+/* A4 Portrait (4 columns x 12 rows = 48 stickers) */
 .virtual-sheet.layout-a4-port-sticker {
   width: 630px;
   height: 890px; /* A4 aspect ratio 210:297 */
   grid-template-columns: repeat(4, 1fr);
-  grid-template-rows: repeat(8, 1fr);
-  gap: 1px;
-  background: #e2e8f0;
+  grid-template-rows: repeat(12, 1fr);
+  padding: 12px;
 }
 
 /* Single Khadi Tag Tile (With Brown Rosette KVIB Header & Footer) */
@@ -772,46 +770,28 @@ table.inv-table tbody tr.row-selected {
   background-repeat: no-repeat;
 }
 
-/* Single Barcode Sticker Tile (Pure barcode + text, matching user screenshot!) */
 .sticker-tile {
-  background: #ffffff;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 4px 6px 4px;
   overflow: hidden;
-  position: relative;
-  border: 1px dashed rgba(0, 0, 0, 0.22); /* delicate cutting guide */
-  box-sizing: border-box;
+  border: 1px dashed #cbd5e1;
+  background: white;
 }
-.sticker-tile-barcode-box {
-  width: 100%;
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-}
-.sticker-tile-barcode-box svg, .sticker-tile-barcode-box canvas {
-  width: 96%;
-  height: auto;
-  max-height: 48px;
+.sticker-tile svg {
   display: block;
+  width: 100%;
+  height: 100%;
 }
-.sticker-barcode-label {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  color: #0f172a;
-  letter-spacing: 0.08em;
-  line-height: 1.1;
-  margin-top: 1px;
-  text-align: center;
-}
+
+/* Match the 4 mm inset used for A4 PDF exports. */
+@page a4Landscape { size: A4 landscape; margin: 0; }
+@page a4Portrait { size: A4 portrait; margin: 0; }
+@page pressSheet { size: 18in 12in; margin: 0; }
 
 /* Print Only Stylesheet */
 @media print {
+  .view-panel.print-panel-active, .preview-screen-wrap { display: block !important; }
+  .toast-msg { display: none !important; }
+  .virtual-sheet:last-child { page-break-after: auto; }
+  .layout-a4-land-sticker, .layout-a4-port-sticker { padding: 4mm; }
   body {
     background: #fff !important;
     color: #000 !important;
@@ -841,16 +821,19 @@ table.inv-table tbody tr.row-selected {
   
   /* 12x18 inches print format */
   .virtual-sheet.layout-12x18-tag, .virtual-sheet.layout-12x18-sticker {
+    page: pressSheet;
     width: 18in !important;
     height: 12in !important;
   }
   /* A4 landscape print format */
   .virtual-sheet.layout-a4-land-tag, .virtual-sheet.layout-a4-land-sticker {
+    page: a4Landscape;
     width: 297mm !important;
     height: 210mm !important;
   }
   /* A4 portrait print format */
   .virtual-sheet.layout-a4-port-tag, .virtual-sheet.layout-a4-port-sticker {
+    page: a4Portrait;
     width: 210mm !important;
     height: 297mm !important;
   }
@@ -1052,18 +1035,18 @@ table.inv-table tbody tr.row-selected {
         <div class="control-select-group">
           <label for="paper-layout-select">Paper Size:</label>
           <select id="paper-layout-select" class="select-styled">
-            <option value="press_12x18" selected>12x18" Press Sheet (36 Tags · 81 Stickers) [Recommended]</option>
-            <option value="a4_land">A4 Sheet - Landscape (18 Tags · 36 Stickers)</option>
-            <option value="a4_port">A4 Sheet - Portrait (16 Tags · 32 Stickers)</option>
+            <option value="press_12x18">12x18" Press Sheet (36 Tags · 81 Stickers)</option>
+            <option value="a4_land" selected>A4 Sheet - Landscape (18 Tags · 48 Stickers)</option>
+            <option value="a4_port">A4 Sheet - Portrait (16 Tags · 48 Stickers)</option>
           </select>
         </div>
 
         <div class="control-select-group">
           <label for="global-format-mode">Format Rule:</label>
           <select id="global-format-mode" class="select-styled">
-            <option value="auto" selected>✨ Auto by Category (Khadi ➔ Tag, VI &amp; Others ➔ Sticker)</option>
+            <option value="auto">✨ Auto by Category (Khadi ➔ Tag, VI &amp; Others ➔ Sticker)</option>
             <option value="all_tags">🏷️ Force All to Khadi Tags (Cardstock)</option>
-            <option value="all_stickers">|||| Force All to Barcode Stickers (Plain)</option>
+            <option value="all_stickers" selected>|||| Force All to Barcode Stickers (Plain)</option>
           </select>
         </div>
       </div>
@@ -1231,7 +1214,7 @@ table.inv-table tbody tr.row-selected {
   // Determine effective print format (Tag vs Sticker)
   function getEffectiveFormat(item) {
     const globalModeEl = document.getElementById("global-format-mode");
-    const globalMode = globalModeEl ? globalModeEl.value : "auto";
+    const globalMode = globalModeEl ? globalModeEl.value : "all_stickers";
     if (globalMode === "all_tags") return "tag";
     if (globalMode === "all_stickers") return "sticker";
     if (item.format) return item.format;
@@ -1241,7 +1224,7 @@ table.inv-table tbody tr.row-selected {
   // Layout Configurations for Tag vs Sticker
   function getTagLayoutConfig() {
     const sel = document.getElementById("paper-layout-select");
-    const val = sel ? sel.value : "press_12x18";
+    const val = sel ? sel.value : "a4_land";
     if (val === "press_12x18") {
       return {
         paper: "press_12x18",
@@ -1280,7 +1263,7 @@ table.inv-table tbody tr.row-selected {
 
   function getStickerLayoutConfig() {
     const sel = document.getElementById("paper-layout-select");
-    const val = sel ? sel.value : "press_12x18";
+    const val = sel ? sel.value : "a4_land";
     if (val === "press_12x18") {
       return {
         paper: "press_12x18",
@@ -1297,22 +1280,22 @@ table.inv-table tbody tr.row-selected {
         paper: "a4_land",
         type: "sticker",
         cols: 6,
-        rows: 6,
-        perSheet: 36,
+        rows: 8,
+        perSheet: 48,
         className: "layout-a4-land-sticker",
-        label: "A4 Landscape (6×6 = 36 Barcode Stickers)",
-        pdf: { orientation: "landscape", unit: "mm", format: "a4", itemW: 49.5, itemH: 35.0 }
+        label: "A4 Landscape (6×8 = 48 Barcode Stickers)",
+        pdf: { orientation: "landscape", unit: "mm", format: "a4" }
       };
     } else {
       return {
         paper: "a4_port",
         type: "sticker",
         cols: 4,
-        rows: 8,
-        perSheet: 32,
+        rows: 12,
+        perSheet: 48,
         className: "layout-a4-port-sticker",
-        label: "A4 Portrait (4×8 = 32 Barcode Stickers)",
-        pdf: { orientation: "portrait", unit: "mm", format: "a4", itemW: 52.5, itemH: 37.12 }
+        label: "A4 Portrait (4×12 = 48 Barcode Stickers)",
+        pdf: { orientation: "portrait", unit: "mm", format: "a4" }
       };
     }
   }
@@ -1510,38 +1493,32 @@ table.inv-table tbody tr.row-selected {
     return tile;
   }
 
-  // Render a Single Plain Barcode Sticker Tile (Matching user's CorelDraw screenshot!)
+  // Use the same Code 128 modules for SVG and PDF, with ten blank modules per side.
+  function stickerBars(code) {
+    const encoded = {};
+    JsBarcode(encoded, code, { format: "CODE128" });
+    const bits = encoded.encodings.map(part => part.data).join("");
+    const unit = 1 / (bits.length + 20);
+    return Array.from(bits.matchAll(/1+/g), run => ({
+      left: (10 + run.index) * unit, width: run[0].length * unit
+    }));
+  }
+
   function createStickerTileElement(barcodeCode) {
     const tile = document.createElement("div");
     tile.className = "sticker-tile";
-
-    const bBox = document.createElement("div");
-    bBox.className = "sticker-tile-barcode-box";
-
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    bBox.appendChild(svg);
-
     try {
-      if (typeof JsBarcode === "function") {
-        JsBarcode(svg, barcodeCode, {
-          format: "CODE128",
-          width: 1.8,
-          height: 42,
-          displayValue: false,
-          margin: 2,
-          background: "#ffffff",
-          lineColor: "#000000"
-        });
-      }
-    } catch(err) {
-      console.warn("JsBarcode error:", err);
+      const bars = stickerBars(barcodeCode);
+      const path = bars.map(b => `M${b.left * 1000} 30h${b.width * 1000}v340H${b.left * 1000}Z`).join("");
+      tile.innerHTML = `<svg viewBox="0 0 1000 500" preserveAspectRatio="none">
+        <path d="${path}" fill="black"/>
+        <text x="500" y="462" text-anchor="middle" font-family="monospace"
+          font-weight="bold" font-size="${Math.min(72, 1400 / barcodeCode.length)}" fill="black"></text>
+      </svg>`;
+      tile.querySelector("text").textContent = barcodeCode;
+    } catch (err) {
+      tile.textContent = "Invalid barcode: " + barcodeCode;
     }
-
-    const codeLbl = document.createElement("div");
-    codeLbl.className = "sticker-barcode-label";
-    codeLbl.textContent = barcodeCode;
-    tile.appendChild(bBox);
-    tile.appendChild(codeLbl);
     return tile;
   }
 
@@ -1719,52 +1696,19 @@ table.inv-table tbody tr.row-selected {
     ctx.strokeRect(0, 0, w, h);
   }
 
-  // Generate Plain Barcode Sticker image on canvas for PDF export
-  function drawStickerToCanvas(targetCanvas, barcodeCode) {
-    const w = 400;
-    const h = 266; // 1.5 ratio matching 50.8mm x 33.86mm
-    targetCanvas.width = w;
-    targetCanvas.height = h;
-    const ctx = targetCanvas.getContext("2d");
-
-    // 1. White Background
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, w, h);
-
-    // 2. Render barcode onto temporary canvas
-    const bcCanvas = document.createElement("canvas");
-    try {
-      if (typeof JsBarcode === "function") {
-        JsBarcode(bcCanvas, barcodeCode, {
-          format: "CODE128",
-          width: 2.2,
-          height: 110,
-          displayValue: false,
-          margin: 4,
-          background: "#ffffff",
-          lineColor: "#000000"
-        });
-      }
-    } catch(e) {}
-
-    const bcW = Math.min(w - 20, bcCanvas.width);
-    const bcH = Math.min(h - 55, bcCanvas.height);
-    const bcX = (w - bcW) / 2;
-    const bcY = 12;
-    ctx.drawImage(bcCanvas, bcX, bcY, bcW, bcH);
-
-    // 3. Barcode Text Label Centered Below
-    ctx.fillStyle = "#0f172a";
-    ctx.font = "bold 24px 'JetBrains Mono', monospace";
-    ctx.textAlign = "center";
-    ctx.fillText(barcodeCode, w / 2, bcY + bcH + 34);
-
-    // 4. Dashed cutting border matching CorelDraw screenshot
-    ctx.strokeStyle = "#cbd5e1";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
-    ctx.setLineDash([]);
+  // Vector bars stay sharp at the printer's native resolution.
+  function drawStickerPdf(doc, code, x, y, w, h) {
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.12);
+    doc.setLineDashPattern([0.6, 0.6], 0);
+    doc.rect(x, y, w, h);
+    doc.setFillColor(0);
+    for (const bar of stickerBars(code)) {
+      doc.rect(x + bar.left * w, y + h * 0.06, bar.width * w, h * 0.68, "F");
+    }
+    doc.setFont("courier", "bold");
+    doc.setFontSize(Math.min(h * 0.144, w * 1.4 / code.length) * 72 / 25.4);
+    doc.text(code, x + w / 2, y + h * 0.924, { align: "center" });
   }
 
   // High-Resolution PDF Export via jsPDF
@@ -1808,25 +1752,32 @@ table.inv-table tbody tr.row-selected {
         }
       }
 
-      const itemW = cfg.pdf.itemW;
-      const itemH = cfg.pdf.itemH;
+      const a4Sticker = sheetObj.type === "sticker" && cfg.pdf.format === "a4";
+      const inset = a4Sticker ? 4 : 0;
+      const page = doc.internal.pageSize;
+      const itemW = a4Sticker ? (page.getWidth() - 2 * inset) / cfg.cols : cfg.pdf.itemW;
+      const itemH = a4Sticker ? (page.getHeight() - 2 * inset) / cfg.rows : cfg.pdf.itemH;
       const cols = cfg.cols;
       const pageItems = sheetObj.items;
 
       for (let i = 0; i < pageItems.length; i++) {
         const c = i % cols;
         const r = Math.floor(i / cols);
-        const x = c * itemW;
-        const y = r * itemH;
-
+        const x = inset + c * itemW;
+        const y = inset + r * itemH;
+        const code = pageItems[i].barcode;
         if (sheetObj.type === "tag") {
-          drawTagToCanvas(tempCanvas, pageItems[i].barcode);
+          drawTagToCanvas(tempCanvas, code);
+          doc.addImage(tempCanvas.toDataURL("image/jpeg", 0.96), "JPEG", x, y, itemW, itemH);
         } else {
-          drawStickerToCanvas(tempCanvas, pageItems[i].barcode);
+          try {
+            drawStickerPdf(doc, code, x, y, itemW, itemH);
+          } catch (err) {
+            console.error(err);
+            alert("Could not export barcode: " + code);
+            return;
+          }
         }
-
-        const imgData = tempCanvas.toDataURL("image/jpeg", 0.96);
-        doc.addImage(imgData, "JPEG", x, y, itemW, itemH);
       }
     }
 
